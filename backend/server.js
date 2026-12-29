@@ -755,7 +755,7 @@ app.get("/api/library/file", (req, res) => {
   };
   res.set("Content-Type", contentTypes[ext] || "application/octet-stream");
   res.set("Content-Length", String(stat.size));
-  res.set("Content-Disposition", 'attachment; filename="' + path.basename(resolved).replace(/["\\r\\n]/g, "_") + '"');
+  res.set("Content-Disposition", 'attachment; filename="' + path.basename(resolved).replace(/["\r\n]/g, "_") + '"');
   res.set("Cache-Control", "private, no-store");
   res.sendFile(resolved, err => {
     if (err && !res.headersSent) res.status(err.statusCode || 500).json({ error: "Could not read audio file" });
@@ -835,7 +835,7 @@ function parseSpotifyTrackId(value) {
   let parsed;
   try { parsed = new URL(input); } catch { return null; }
   if (parsed.protocol !== "https:" || !["open.spotify.com", "www.open.spotify.com"].includes(parsed.hostname.toLowerCase())) return null;
-  const match = parsed.pathname.match(/^\\/(?:intl-[a-z]{2}\\/)?track\\/([a-zA-Z0-9]{22})\\/?$/i);
+  const match = parsed.pathname.match(/^\/(?:intl-[a-z]{2}\/)?track\/([a-zA-Z0-9]{22})\/?$/i);
   return match ? match[1] : null;
 }
 
@@ -861,7 +861,7 @@ async function fetchTrackViaEmbed(trackId) {
   });
   if (!response.ok) throw new Error(`Spotify embed page error (${response.status})`);
   const html = await response.text();
-  const match = html.match(/<script id="__NEXT_DATA__" type="application\\/json">([\\s\\S]*?)<\\/script>/);
+  const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
   if (!match) throw new Error("Could not find track data on Spotify's embed page (its layout may have changed)");
   const data = JSON.parse(match[1]);
   const entity = data?.props?.pageProps?.state?.data?.entity;
