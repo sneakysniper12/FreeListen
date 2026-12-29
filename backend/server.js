@@ -732,6 +732,36 @@ function resolveLibraryPath(relpath) {
   return resolved;
 }
 
+// Serves an authenticated audio file to trusted clients such as FreeStrum.
+// The relative path is resolved through the same containment and extension
+// checks used by the delete and artwork routes.
+app.get("/api/library/file", (req, res) => {
+  const requested = req.query.path;
+  if (typeof requested !== "string" || !requested.trim()) {
+    return res.status(400).json({ error: "path is required" });
+  }
+  const resolved = resolveLibraryPath(requested);
+  if (!resolved) return res.status(400).json({ error: "Not a valid library file" });
+  let stat;
+  try { stat = fs.statSync(resolved); } catch {}
+  if (!stat?.isFile()) return res.status(404).json({ error: "File not found" });
+
+  const ext = path.extname(resolved).toLowerCase();
+  const contentTypes = {
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".opus": "audio/ogg",
+    ".m4a": "audio/mp4",
+  };
+  res.set("Content-Type", contentTypes[ext] || "application/octet-stream");
+  res.set("Content-Length", String(stat.size));
+  res.set("Content-Disposition", 'attachment; filename="' + path.basename(resolved).replace(/["\\r\\n]/g, "_") + '"');
+  res.set("Cache-Control", "private, no-store");
+  res.sendFile(resolved, err => {
+    if (err && !res.headersSent) res.status(err.statusCode || 500).json({ error: "Could not read audio file" });
+  });
+});
+
 // Cached by path and mtime, so scrolling the grid doesn't spawn an ffmpeg
 // per tile.
 app.get("/api/library/art/:relpath", async (req, res) => {
@@ -793,6 +823,87 @@ async function getSpotifyToken() {
   spotifyToken = { value: data.access_token, expiresAt: Date.now() + (data.expires_in - 60) * 1000 };
   return spotifyToken.value;
 }
+
+// Resolves one Spotify track URL/URI into the metadata shape used by
+// /api/download. Spotify supplies metadata only; audio is sourced separately
+// by the existing yt-dlp download worker.
+function parseSpotifyTrackId(value) {
+  if (typeof value !== "string") return null;
+  const input = value.trim();
+  const uri = input.match(/^spotify:track:([a-zA-Z0-9]{22})$/);
+  if (uri) return uri[1];
+  let parsed;
+  try { parsed = new URL(input); } catch { return null; }
+  if (parsed.protocol !== "https:" || !["open.spotify.com", "www.open.spotify.com"].includes(parsed.hostname.toLowerCase())) return null;
+  const match = parsed.pathname.match(/^\\/(?:intl-[a-z]{2}\\/)?track\\/([a-zA-Z0-9]{22})\\/?$/i);
+  return match ? match[1] : null;
+}
+
+function normalizeSpotifyTrack(track) {
+  if (!track || typeof track.name !== "string" || !track.name.trim()) return null;
+  const artists = Array.isArray(track.artists) ? track.artists.map(a => a?.name).filter(Boolean) : [];
+  const images = track.album?.images || [];
+  const coverArtUrl = images[1]?.url || images[0]?.url || null;
+  return {
+    title: track.name.trim(),
+    artist: artists.join(", ") || "Unknown artist",
+    album: track.album?.name || null,
+    year: (track.album?.release_date || "").slice(0, 4) || null,
+    trackNumber: Number.isInteger(track.track_number) ? track.track_number : null,
+    coverArtUrl,
+    source: "spotify",
+  };
+}
+
+async function fetchTrackViaEmbed(trackId) {
+  const response = await fetch(`https://open.spotify.com/embed/track/${trackId}`, {
+    headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" },
+  });
+  if (!response.ok) throw new Error(`Spotify embed page error (${response.status})`);
+  const html = await response.text();
+  const match = html.match(/<script id="__NEXT_DATA__" type="application\\/json">([\\s\\S]*?)<\\/script>/);
+  if (!match) throw new Error("Could not find track data on Spotify's embed page (its layout may have changed)");
+  const data = JSON.parse(match[1]);
+  const entity = data?.props?.pageProps?.state?.data?.entity;
+  if (!entity?.title) throw new Error("That Spotify track is private, unavailable, or does not exist");
+  const images = entity.coverArt?.sources || [];
+  return {
+    title: entity.title,
+    artist: entity.subtitle || "Unknown artist",
+    album: entity.album?.name || null,
+    year: entity.releaseDate?.isoString?.slice(0, 4) || null,
+    trackNumber: null,
+    coverArtUrl: images[1]?.url || images[0]?.url || null,
+    source: "spotify-embed",
+  };
+}
+
+app.get("/api/track", async (req, res) => {
+  const trackId = parseSpotifyTrackId(req.query.url);
+  if (!trackId) return res.status(400).json({ error: "That doesn't look like a valid Spotify track link" });
+  try {
+    if (settings.spotifyClientId && settings.spotifyClientSecret) {
+      try {
+        const token = await getSpotifyToken();
+        const response = await fetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (response.ok) {
+          const track = normalizeSpotifyTrack(await response.json());
+          if (track) return res.json(track);
+        } else {
+          console.warn(`Spotify track API returned ${response.status}; trying public embed metadata`);
+        }
+      } catch (err) {
+        console.warn("Spotify track API lookup failed; trying public embed metadata:", err.message || err);
+      }
+    }
+    res.json(await fetchTrackViaEmbed(trackId));
+  } catch (err) {
+    console.error("Spotify track lookup failed:", err.message || err);
+    res.status(502).json({ error: err.message || "Spotify track lookup failed" });
+  }
+});
 
 const MAX_PLAYLIST_TRACKS = 500;
 
